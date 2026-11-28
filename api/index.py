@@ -1,9 +1,28 @@
+# index-telegram-remind.py — نسخهٔ تلگرام Agent V با یادآوری خودکار تسک‌ها
+# بر پایهٔ index-telegram-url.py ساخته شده (جدیدترین نسخهٔ تلگرام؛ همهٔ اصلاح‌ها،
+# لایهٔ فرمت تلگرام و سقف ۲۰٬۰۰۰ کاراکتری browse_url اینجاست).
+#
+# یادآوری چطور کار می‌کند — Vercel سرورلس است و پروسس پس‌زمینه ندارد، پس:
+#  1. تسک زمان‌دار می‌سازی: /task متن | 30m — یا به ربات بگو «فردا ساعت ۹ یادم بنداز»
+#     (مدل زمان را می‌فهمد و due را می‌فرستد). زمان‌ها به‌وقت تهران‌اند.
+#  2. یک زمان‌بند بیرونی هر ۱۰ دقیقه این آدرس را صدا می‌زند:
+#     GET /api/index?action=remind&secret=<WEBHOOK_SECRET>
+#     (زمان‌بند: Cloudflare Worker — پوشهٔ remind-trigger را ببین؛ همان الگوی
+#     proxscrap-trigger. زمان‌بندی گیت‌هاب نوبت جا می‌اندازد و کرون Vercel در
+#     پلن Hobby فقط روزی یک بار اجرا می‌شود، پس هیچ‌کدام برای یادآوری به‌موقع کافی نیست.)
+#  3. اندپوینت تسک‌هایی که سررسیدشان گذشته و یادآوری نشده‌اند را با «⏰ یادآوری» می‌فرستد
+#     و تیک reminded می‌زند تا تکرار نشود. تست دستی: همان آدرس را در مرورگر باز کن.
+# پیش‌نیاز: دیتابیس (Redis/KV) وصل باشد؛ بدون آن تسک‌ها بین دو پیام نمی‌مانند و
+# یادآوری کار نمی‌کند. /settings وضعیت دیتابیس را نشان می‌دهد.
+# استقرار: همین فایل را با نام api/index.py در پروژهٔ تلگرام Vercel بگذار و Redeploy کن.
+
 from fastapi import FastAPI, Request, Response
 import os, time, json, httpx, traceback, asyncio, logging, ipaddress, socket, subprocess, sys
 import re, html
 from urllib.parse import urlparse, urljoin
 import inspect
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from openai import OpenAI
 from tavily import TavilyClient
 from bs4 import BeautifulSoup
@@ -15,7 +34,8 @@ OPENAI_KEY = os.getenv("OPENAI_API_KEY")
 BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "gpt-4o")
 TAVILY_KEY = os.getenv("TAVILY_API_KEY")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")        # اختیاری ولی توصیه می‌شود
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+CRON_SECRET = os.getenv("CRON_SECRET", "")      # اختیاری؛ Vercel Cron آن را در هدر Authorization می‌فرستد        # اختیاری ولی توصیه می‌شود
 ENABLE_PYTHON = os.getenv("ENABLE_PYTHON", "1") == "1"  # مثل قبل روشن؛ برای خاموش کردن: 0
 try: ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
 except ValueError: ALLOWED_USER_ID = 0
@@ -47,6 +67,10 @@ def _use_kv(): return bool(KV_URL and KV_TOKEN and KV_URL.startswith("http"))
 def _kv(cmd):
     resp = httpx.post(KV_URL, headers={"Authorization": f"Bearer {KV_TOKEN}"}, json=cmd, timeout=10)
     return resp.json().get("result")
+
+def db_available():
+    """آیا دیتابیس وصل است؟ بدون آن db_set هیچ‌جا ذخیره نمی‌کند و هر پیام از اول شروع می‌شود."""
+    return _use_redis() or _use_kv()
 
 def db_get(key, default):
     if _use_redis():
@@ -131,6 +155,10 @@ def _safe_url(url: str) -> bool:
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast: return False
     return True
 
+BROWSE_MAX_CHARS = 20000  # سقف متن صفحه که به مدل می‌رسد (قبلاً ۶۰۰۰)؛ مقالهٔ طولانی کامل‌تر خوانده می‌شود.
+# توجه: نتیجهٔ ابزارها در agent_brain هم جداگانه بریده می‌شد (۳۵۰۰ کاراکتر) —
+# آن سقف هم باید همین‌قدر باشد، وگرنه این افزایش هیچ اثری ندارد.
+
 def browse_url(url: str):
     try:
         with httpx.Client(timeout=10, headers={"User-Agent": "Mozilla/5.0"}) as c:
@@ -144,7 +172,10 @@ def browse_url(url: str):
         soup = BeautifulSoup(r.text[:400000], 'html.parser')
         for s in soup(["script", "style", "nav", "footer"]): s.decompose()
         lines = [l.strip() for l in soup.get_text(separator="\n").splitlines() if l.strip()]
-        return "\n".join(lines)[:6000]
+        text = "\n".join(lines)
+        if len(text) > BROWSE_MAX_CHARS:
+            return text[:BROWSE_MAX_CHARS] + f"\n\n[… متن صفحه طولانی‌تر است؛ فقط {BROWSE_MAX_CHARS:,} کاراکتر اول خوانده شد.]"
+        return text
     except Exception as e: return f"خطا در باز کردن URL: {e}"
 
 def execute_python(code: str):
@@ -160,16 +191,83 @@ def execute_python(code: str):
         return f"خطا: اجرای جداگانه‌ی کد در دسترس نیست ({e})؛ کد اجرا نشد."
     return val[:4000] if val else "کد بدون خروجی اجرا شد ✅"
 
-def manage_task(action: str, task: str = "", task_id: int = 0):
-    tasks = db_get("tasks", [])
+
+# ---------- یادآوری تسک‌ها ----------
+TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+_FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+def _norm_digits(s: str) -> str:
+    return (s or "").translate(_FA_DIGITS).replace("ي", "ی").replace("ك", "ک").strip()
+
+def _parse_due(spec, now=None):
+    """زمان یادآوری را به datetime (به‌وقت تهران) تبدیل می‌کند؛ اگر نفهمید None برمی‌گرداند.
+    فرمت‌ها: 30m ، 2h ، 14:30 ، فردا 9:00 ، امروز 14:30 ، 2026-11-29 09:00 ، ISO کامل."""
+    now = now or datetime.now(TEHRAN_TZ)
+    s = _norm_digits(spec)
+    if not s: return None
+    s_low = s.lower()
+    m = re.fullmatch(r"(\d+)\s*(m|min|mins|minute|minutes|دقیقه|دقيقه)", s_low)
+    if m: return now + timedelta(minutes=int(m.group(1)))
+    m = re.fullmatch(r"(\d+)\s*(h|hr|hrs|hour|hours|ساعت)", s_low)
+    if m: return now + timedelta(hours=int(m.group(1)))
+    m = re.fullmatch(r"(فردا|پس فردا|پس‌فردا)?\s*(ساعت\s*)?(\d{1,2}):(\d{2})", s)
+    if m:
+        day = now.date()
+        if m.group(1) == "فردا": day = day + timedelta(days=1)
+        elif m.group(1) in ("پس فردا", "پس‌فردا"): day = day + timedelta(days=2)
+        dt = datetime(day.year, day.month, day.day, int(m.group(3)), int(m.group(4)), tzinfo=TEHRAN_TZ)
+        if dt <= now and not m.group(1): dt = dt + timedelta(days=1)
+        return dt
+    m = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})", s)
+    if m:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), tzinfo=TEHRAN_TZ)
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=TEHRAN_TZ)
+        return dt
+    except ValueError:
+        return None
+
+def _fmt_due(iso):
+    """نمایش شمسی زمان سررسید: «جمعه ۸ آذر ۱۴۰۴، ساعت ۰۹:۰۰»"""
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=TEHRAN_TZ)
+        dt = dt.astimezone(TEHRAN_TZ)
+        jy, jm, jd = _g2j(dt.year, dt.month, dt.day)
+        return f"{_WEEKDAYS[dt.weekday()]} {jd} {_J_MONTHS[jm-1]} {jy}، ساعت {dt.strftime('%H:%M')}"
+    except Exception:
+        return iso
+
+def manage_task(action: str, task: str = "", task_id: int = 0, due: str = ""):
+    tasks = db_get("tasks", []) or []
+    if not isinstance(tasks, list): tasks = []
     if action == "add":
+        if not (task or "").strip(): return "❌ متن تسک را بنویس."
+        due_dt = _parse_due(due) if (due or "").strip() else None
+        if (due or "").strip() and due_dt is None:
+            return ("❌ زمان یادآوری را نفهمیدم. مثال‌ها: 30m (۳۰ دقیقه دیگر)، 2h ، 14:30 ، "
+                    "فردا 9:00 ، 2026-11-29 09:00")
         nid = max([t["id"] for t in tasks], default=0) + 1
-        tasks.append({"id": nid, "task": task, "status": "pending"})
+        tasks.append({"id": nid, "task": task, "status": "pending",
+                      "due": due_dt.isoformat() if due_dt else None, "reminded": False})
         db_set("tasks", tasks)
-        return f"تسک اضافه شد: {task}"
+        out = f"تسک اضافه شد: {task}"
+        if due_dt: out += f"\n⏰ یادآوری: {_fmt_due(due_dt.isoformat())}"
+        elif not db_available(): out += "\n⚠️ دیتابیس وصل نیست؛ این تسک ذخیره نمی‌شود."
+        return out
     if action == "list":
         if not tasks: return "هیچ تسکی وجود ندارد"
-        return "\n".join([f"{t['id']}. {t['task']} [{t['status']}]" for t in tasks])
+        lines = []
+        for t in tasks:
+            if not isinstance(t, dict): continue
+            due = t.get("due")
+            if due:
+                mark = "🔔 یادآوری شد" if t.get("reminded") else f"⏰ {_fmt_due(due)}"
+                lines.append(f"{t['id']}. {t['task']} [{t['status']}] — {mark}")
+            else:
+                lines.append(f"{t['id']}. {t['task']} [{t['status']}]")
+        return "\n".join(lines) if lines else "هیچ تسکی وجود ندارد"
     if action == "done":
         for t in tasks:
             if t['id'] == task_id: t['status'] = "done"
@@ -203,9 +301,9 @@ def file_store(action: str, filename: str = "", content: str = ""):
 
 tools = [
  {"type":"function","function":{"name":"search_web","description":"جستجوی پیشرفته وب برای تحقیق عمیق","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
- {"type":"function","function":{"name":"browse_url","description":"باز کردن و خواندن محتوای یک URL","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
+ {"type":"function","function":{"name":"browse_url","description":"باز کردن و خواندن محتوای یک URL برای خلاصه، ترجمه یا پاسخ دربارهٔ آن صفحه","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
  {"type":"function","function":{"name":"execute_python","description":"نوشتن و اجرای کد پایتون و برگرداندن خروجی","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}},
- {"type":"function","function":{"name":"manage_task","description":"مدیریت تسک پروژه - فقط وقتی کاربر صریحا تسک گفت","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["add","list","done","delete"]},"task":{"type":"string"},"task_id":{"type":"integer"}},"required":["action"]}}},
+ {"type":"function","function":{"name":"manage_task","description":"مدیریت تسک پروژه - فقط وقتی کاربر صریحا تسک گفت؛ اگر زمان یادآوری خواست (مثلاً «فردا ساعت ۹ یادم بنداز»)، due را هم بفرست","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["add","list","done","delete"]},"task":{"type":"string"},"task_id":{"type":"integer"},"due":{"type":"string","description":"زمان یادآوری (اختیاری): 30m یا 2h یا 14:30 یا فردا 9:00 یا 2026-11-29 09:00، به‌وقت تهران"}},"required":["action"]}}},
  {"type":"function","function":{"name":"remember_info","description":"حافظه بلندمدت کاربر","parameters":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"action":{"type":"string","enum":["save","get","list"]}},"required":["key","action"]}}},
  {"type":"function","function":{"name":"file_store","description":"ذخیره و خواندن فایل متنی در دیتابیس","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["write","read","list"]},"filename":{"type":"string"},"content":{"type":"string"}},"required":["action","filename"]}}},
 ]
@@ -218,8 +316,10 @@ SYSTEM_PROMPT = """
 - برای کارهای پیچیده چند مرحله فکر کن و چند ابزار پشت سر هم صدا بزن
 - فقط وقتی کاربر گفت "تسک" یا "وظیفه" از manage_task استفاده کن، برای "تحقیق کن" فقط search_web و browse_url بزن
 - اگر کاربر گفت "تحقیق کن" اول search_web بعد browse_url بزن بعد تحلیل کن
+- اگر کاربر لینک/آدرس فرستاد یا خلاصه/ترجمهٔ یک صفحه را خواست، اول حتماً browse_url را با همان آدرس صدا بزن و فقط بر اساس متنی که واقعاً خواندی خلاصه یا ترجمه کن؛ اگر browse_url خطا داد همان خطا را بگو و محتوا را از خودت نساز
 - اگر کد یا تحلیل دیتا خواست با execute_python بنویس و اجرا کن
 - حافظه را با remember_info مدیریت کن
+- اگر کاربر خواست چیزی را یادآوری کنی (مثلاً «فردا ساعت ۹ یادم بنداز» یا «۱۰ دقیقه دیگه بهم بگو»)، با manage_task یک تسک زمان‌دار بساز (due را بفرست: 30m ، 2h ، 14:30 ، فردا 9:00) و زمان یادآوری را به کاربر بگو؛ تسک زمان‌دار سر موعد خودکار یادآوری می‌شود.
 - همیشه فارسی، دقیق و کاربردی جواب بده
 - هرگز نگو نمی‌توانم، تلاش کن
 - فرمت جواب برای تلگرام (مهم — خروجی خام در تلگرام به‌هم می‌ریزد):
@@ -418,7 +518,7 @@ def run_tool(name, args):
     if name == "search_web": return search_web(args["query"])
     if name == "browse_url": return browse_url(args["url"])
     if name == "execute_python": return execute_python(args["code"])
-    if name == "manage_task": return manage_task(args["action"], args.get("task", ""), int(args.get("task_id", 0) or 0))
+    if name == "manage_task": return manage_task(args["action"], args.get("task", ""), int(args.get("task_id", 0) or 0), args.get("due", "") or "")
     if name == "remember_info": return remember_info(args["key"], args.get("value", ""), args["action"])
     if name == "file_store": return file_store(args["action"], args["filename"], args.get("content", ""))
     return "ابزار ناشناخته"
@@ -563,7 +663,10 @@ async def agent_brain(user_id, user_text: str, on_status=None):
             await status("\n".join(labels))
             results = await asyncio.gather(*[call_tool(tc, step) for tc in msg.tool_calls])  # موازی
             for tc, res in zip(msg.tool_calls, results):
-                messages.append({"role":"tool","tool_call_id":tc.id,"content":str(res)[:3500]})
+                # سقف نتیجهٔ ابزار ۲۰۰۰۰ کاراکتر است تا متن browse_url (که خودش تا
+                # ۲۰۰۰۰ کاراکتر برمی‌گرداند) پیش از رسیدن به مدل بریده نشود.
+                # قبلاً ۳۵۰۰ بود و افزایش سقف browse_url به‌تنهایی هیچ اثری نداشت.
+                messages.append({"role":"tool","tool_call_id":tc.id,"content":str(res)[:20000]})
             step += 1
             await status("🤔 در حال بررسی نتایج...")
         except Exception as e:
@@ -893,10 +996,52 @@ async def run(fn, *a): return await asyncio.to_thread(fn, *a)
 
 app = FastAPI()
 
+
+async def check_reminders(req):
+    """اندپوینت یادآوری: GET /api/index?action=remind&secret=<WEBHOOK_SECRET>
+    (یا هدر Authorization: Bearer <CRON_SECRET> برای Vercel Cron، که در آن صورت
+    هدر x-vercel-cron-schedule هم کافی است و کوئری لازم نیست).
+    تسک‌های pending که سررسیدشان گذشته و هنوز یادآوری نشده‌اند را به ALLOWED_USER_ID می‌فرستد
+    و تیک reminded می‌زند تا تکرار نشود."""
+    allowed = {s for s in (WEBHOOK_SECRET, CRON_SECRET) if s}
+    if allowed:
+        got = req.query_params.get("secret") or ""
+        auth = req.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "): got = auth[7:].strip()
+        if got not in allowed:
+            return Response(status_code=403)
+    if not db_available():
+        return {"ok": True, "sent": 0, "db": False,
+                "message": "دیتابیس (Redis/KV) وصل نیست؛ تسک‌ها ذخیره نمی‌شوند و یادآوری کار نمی‌کند."}
+    if not ALLOWED_USER_ID:
+        return {"ok": True, "sent": 0, "db": True,
+                "message": "ALLOWED_USER_ID تنظیم نشده؛ نمی‌دانم یادآوری را به چه کسی بفرستم."}
+    tasks = db_get("tasks", []) or []
+    if not isinstance(tasks, list): tasks = []
+    now = datetime.now(TEHRAN_TZ)
+    sent, changed = 0, False
+    for t in tasks:
+        if not isinstance(t, dict) or t.get("status") != "pending" or t.get("reminded") or not t.get("due"):
+            continue
+        try: due = datetime.fromisoformat(t["due"])
+        except ValueError: continue
+        if due.tzinfo is None: due = due.replace(tzinfo=TEHRAN_TZ)
+        if due <= now:
+            await send_message(ALLOWED_USER_ID, f"⏰ یادآوری: {t.get('task', '')}\n(موعد: {_fmt_due(t['due'])})")
+            t["reminded"] = True
+            sent += 1
+            changed = True
+    if changed: db_set("tasks", tasks)
+    return {"ok": True, "sent": sent, "checked": len(tasks), "db": True}
+
 @app.get("/")
 @app.get("/api/index")
-async def root():
-    return {"status":"Agent running","redis":bool(REDIS_URL),"kv":bool(KV_URL),"python_tool":ENABLE_PYTHON,"search":bool(tavily)}
+async def root(req: Request):
+    # Vercel Cron (پلن Pro) کوئری نمی‌فرستد؛ فقط هدر x-vercel-cron-schedule را می‌فرستد
+    # و CRON_SECRET را در Authorization. آن را هم به‌عنوان درخواست یادآوری می‌پذیریم.
+    if req.query_params.get("action") == "remind" or req.headers.get("x-vercel-cron-schedule"):
+        return await check_reminders(req)
+    return {"status":"Agent running","redis":bool(REDIS_URL),"kv":bool(KV_URL),"python_tool":ENABLE_PYTHON,"search":bool(tavily),"reminders":True}
 
 @app.post("/")
 @app.post("/api/index")
@@ -924,12 +1069,14 @@ async def webhook(req: Request):
             await send_message(chat_id,"فعلاً فقط پیام متنی را می‌فهمم 🙂")
             return {"ok":True}
         if text.startswith("/start"):
-            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• ابزارها: /tools ، /tool")
+            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• تسک با یادآوری: /task متن | زمان (مثلاً 30m یا فردا 9:00)\n• ابزارها: /tools ، /tool")
             return {"ok":True}
         if text.startswith("/settings"):
             cfg = await run(get_cfg)
+            db_ok = await run(db_available)
             src = lambda k: "ذخیره‌شده در ربات" if k in cfg["saved"] else "از Vercel"
-            await send_message(chat_id, f"⚙️ تنظیمات فعلی:\n• پرووایدر: {cfg['base_url']} ({src('base_url')})\n• مدل: {cfg['model']} ({src('model')})\n• کلید: {mask(cfg['api_key'])} ({src('api_key')})\n\nتغییر: /provider آدرس ، /model نام ، /key کلید\nتست: /test ، بازگشت به Vercel: /resetsettings")
+            db_line = "دیتابیس: وصل است ✅" if db_ok else "دیتابیس: وصل نیست ❌ — /key و /provider و /model ذخیره نمی‌شوند"
+            await send_message(chat_id, f"⚙️ تنظیمات فعلی:\n• پرووایدر: {cfg['base_url']} ({src('base_url')})\n• مدل: {cfg['model']} ({src('model')})\n• کلید: {mask(cfg['api_key'])} ({src('api_key')})\n• {db_line}\n\nتغییر: /provider آدرس ، /model نام ، /key کلید\nتست: /test ، بازگشت به Vercel: /resetsettings")
             return {"ok":True}
         if text.startswith("/resetsettings"):
             await run(db_set, "settings", {})
@@ -949,7 +1096,8 @@ async def webhook(req: Request):
                         await send_message(chat_id, "آدرس باید با https:// شروع شود. مثال: /provider https://api.openai.com/v1"); return {"ok":True}
                 await run(set_setting, name, val)
                 shown = mask(val) if name == "api_key" else val
-                await send_message(chat_id, f"✅ ذخیره شد ({name}): {shown}\nبرای امتحان: /test" + ("\n(پیام کلید از چت پاک شد)" if name == "api_key" else ""))
+                warn = "" if await run(db_available) else "\n\n⚠️ دیتابیس (Redis/KV) وصل نیست؛ این مقدار ذخیره نمی‌شود و با پیام بعدی از بین می‌رود. آن را در متغیرهای Vercel بگذار یا دیتابیس وصل کن."
+                await send_message(chat_id, f"✅ ذخیره شد ({name}): {shown}\nبرای امتحان: /test" + ("\n(پیام کلید از چت پاک شد)" if name == "api_key" else "") + warn)
                 return {"ok":True}
         if text.startswith("/test"):
             cfg = await run(get_cfg)
@@ -1019,7 +1167,11 @@ async def webhook(req: Request):
             await send_message(chat_id, await run(manage_task,"list"))
             return {"ok":True}
         if text.startswith("/task "):
-            await send_message(chat_id, await run(manage_task,"add",text[6:]))
+            # فرمت: /task متن تسک | زمان — زمان اختیاری است: 30m ، 2h ، 14:30 ، فردا 9:00
+            rest = text[6:].strip()
+            parts = [p.strip() for p in rest.split("|", 1)]
+            due = parts[1] if len(parts) > 1 else ""
+            await send_message(chat_id, await run(manage_task, "add", parts[0], 0, due))
             return {"ok":True}
         if text.startswith("/memory"):
             await send_message(chat_id, await run(remember_info,"all","","list"))
