@@ -3,8 +3,9 @@
 # لایهٔ فرمت تلگرام و سقف ۲۰٬۰۰۰ کاراکتری browse_url اینجاست).
 #
 # یادآوری چطور کار می‌کند — Vercel سرورلس است و پروسس پس‌زمینه ندارد، پس:
-#  1. تسک زمان‌دار می‌سازی: /task متن | 30m — یا به ربات بگو «فردا ساعت ۹ یادم بنداز»
-#     (مدل زمان را می‌فهمد و due را می‌فرستد). زمان‌ها به‌وقت تهران‌اند.
+#  1. تسک زمان‌دار می‌سازی: /task متن | 30m — یا زمان را در متن بنویس («۱ دقیقه دیگه بگو درود»،
+#     «فردا ساعت ۹ زنگ بزن») یا به ربات بگو «فردا ساعت ۹ یادم بنداز»
+#     (مدل زمان را می‌فهمد و due را می‌فرستد؛ اگر زمان در متن باشد، از متن درمی‌آید). زمان‌ها به‌وقت تهران‌اند.
 #  2. یک زمان‌بند بیرونی هر ۱۰ دقیقه این آدرس را صدا می‌زند:
 #     GET /api/index?action=remind&secret=<WEBHOOK_SECRET>
 #     (زمان‌بند: Cloudflare Worker — پوشهٔ remind-trigger را ببین؛ همان الگوی
@@ -18,7 +19,7 @@
 
 from fastapi import FastAPI, Request, Response
 import os, time, json, httpx, traceback, asyncio, logging, ipaddress, socket, subprocess, sys
-import re, html 
+import re, html
 from urllib.parse import urlparse, urljoin
 import inspect
 from datetime import datetime, timezone, timedelta
@@ -201,7 +202,7 @@ def _norm_digits(s: str) -> str:
 
 def _parse_due(spec, now=None):
     """زمان یادآوری را به datetime (به‌وقت تهران) تبدیل می‌کند؛ اگر نفهمید None برمی‌گرداند.
-    فرمت‌ها: 30m ، 2h ، 14:30 ، فردا 9:00 ، امروز 14:30 ، 2026-11-29 09:00 ، ISO کامل."""
+    فرمت‌ها: 30m ، 2h ، 14:30 ، 9 ، فردا 9:00 ، فردا ساعت 9 ، امروز 14:30 ، 2026-11-29 09:00 ، ISO کامل."""
     now = now or datetime.now(TEHRAN_TZ)
     s = _norm_digits(spec)
     if not s: return None
@@ -210,12 +211,12 @@ def _parse_due(spec, now=None):
     if m: return now + timedelta(minutes=int(m.group(1)))
     m = re.fullmatch(r"(\d+)\s*(h|hr|hrs|hour|hours|ساعت)", s_low)
     if m: return now + timedelta(hours=int(m.group(1)))
-    m = re.fullmatch(r"(فردا|پس فردا|پس‌فردا)?\s*(ساعت\s*)?(\d{1,2}):(\d{2})", s)
+    m = re.fullmatch(r"(فردا|پس فردا|پس‌فردا)?\s*(ساعت\s*)?(\d{1,2})(?::(\d{2}))?", s)
     if m:
         day = now.date()
         if m.group(1) == "فردا": day = day + timedelta(days=1)
         elif m.group(1) in ("پس فردا", "پس‌فردا"): day = day + timedelta(days=2)
-        dt = datetime(day.year, day.month, day.day, int(m.group(3)), int(m.group(4)), tzinfo=TEHRAN_TZ)
+        dt = datetime(day.year, day.month, day.day, int(m.group(3)), int(m.group(4) or 0), tzinfo=TEHRAN_TZ)
         if dt <= now and not m.group(1): dt = dt + timedelta(days=1)
         return dt
     m = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})", s)
@@ -227,6 +228,86 @@ def _parse_due(spec, now=None):
         return dt
     except ValueError:
         return None
+
+_FA_NUMWORDS = {"یک": 1, "دو": 2, "سه": 3, "چهار": 4, "پنج": 5,
+                "شش": 6, "هفت": 7, "هشت": 8, "نه": 9, "ده": 10}
+
+def _extract_due_from_text(text, now=None):
+    """زمان یادآوری را از توی متن تسک درمی‌آورد؛ برمی‌گرداند (متن تمیز، due یا None).
+    نمونه‌ها: «۱ دقیقه دیگه بگو درود» → («بگو درود»، now+1min)؛
+    «فردا ساعت ۹ به علی زنگ بزن» → («به علی زنگ بزن»، فردا 9:00)؛
+    «تست 1m» → («تست»، now+1min). اگر چیزی پیدا نشد متن دست‌نخورده برمی‌گردد.
+    ترتیب الگوها مهم است: مشخص‌ترین (تاریخ کامل، فردا/امروز + ساعت) اول."""
+    now = now or datetime.now(TEHRAN_TZ)
+    orig = text or ""
+    # نرمال‌سازی ۱به۱ (بدون strip) تا بازهٔ تطبیق دقیقاً روی متن اصلی بیفتد
+    s = orig.translate(_FA_DIGITS).replace("ي", "ی").replace("ك", "ک")
+    if not s.strip():
+        return orig, None
+
+    def _at(day, hh, mm):
+        return datetime(day.year, day.month, day.day, hh, mm, tzinfo=TEHRAN_TZ)
+
+    def _clock_today(hh, mm):
+        dt = _at(now.date(), hh, mm)
+        return dt if dt > now else dt + timedelta(days=1)
+
+    def _day_time(m, off):
+        return _at(now.date() + timedelta(days=off), int(m.group(2)), int(m.group(3) or 0))
+
+    _nw = "|".join(_FA_NUMWORDS)
+    pats = [
+        # تاریخ کامل: 2026-11-29 09:00
+        (r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})",
+         lambda m: datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                            int(m.group(4)), int(m.group(5)), tzinfo=TEHRAN_TZ)),
+        # فردا/پس‌فردا + ساعت: «فردا ساعت ۹»، «فردا 9:00»، «پس فردا 14:30»
+        (r"(?:تا\s*)?(فردا|پس فردا|پس‌فردا)\s*(?:ساعت\s*)?(\d{1,2})(?::(\d{2}))?",
+         lambda m: _day_time(m, 2 if m.group(1).startswith("پس") else 1)),
+        # امروز + ساعت: «امروز ساعت ۱۴:۳۰»
+        (r"(?:تا\s*)?امروز\s*(?:ساعت\s*)?(\d{1,2})(?::(\d{2}))?",
+         lambda m: _at(now.date(), int(m.group(1)), int(m.group(2) or 0))),
+        # امشب → ۲۱:۰۰
+        (r"امشب", lambda m: _clock_today(21, 0)),
+        # ساعت + عدد: «ساعت ۹»، «تا ساعت ۱۴:۳۰»
+        (r"(?:تا\s*)?ساعت\s*(\d{1,2})(?::(\d{2}))?",
+         lambda m: _clock_today(int(m.group(1)), int(m.group(2) or 0))),
+        # ساعت به‌صورت HH:MM: «۱۴:۳۰»
+        (r"(\d{1,2}):(\d{2})",
+         lambda m: _clock_today(int(m.group(1)), int(m.group(2)))),
+        # نسبی با عدد: «۱۰ دقیقه دیگه»، «۲ ساعت بعد»، «تا ۵ دقیقه دیگه»
+        (r"(?:تا\s*)?(\d+)\s*(?:دقیقه|دقيقه)\s*(?:دیگر|دیگه|بعد)?",
+         lambda m: now + timedelta(minutes=int(m.group(1)))),
+        (r"(?:تا\s*)?(\d+)\s*ساعت\s*(?:دیگر|دیگه|بعد)?",
+         lambda m: now + timedelta(hours=int(m.group(1)))),
+        # نسبی با عدد حرفی: «یک ساعت دیگه»، «دو دقیقه دیگه»، «نیم ساعت دیگه»
+        (rf"(?:تا\s*)?({_nw})\s*(?:دقیقه|دقيقه)\s*(?:دیگر|دیگه|بعد)?",
+         lambda m: now + timedelta(minutes=_FA_NUMWORDS[m.group(1)])),
+        (rf"(?:تا\s*)?({_nw})\s*ساعت\s*(?:دیگر|دیگه|بعد)?",
+         lambda m: now + timedelta(hours=_FA_NUMWORDS[m.group(1)])),
+        (r"(?:تا\s*)?نیم\s*ساعت\s*(?:دیگر|دیگه|بعد)?",
+         lambda m: now + timedelta(minutes=30)),
+        # مشخصهٔ لاتین: «تست 1m»، «جلسه 2h»
+        (r"(\d+)\s*(m|min|mins|minute|minutes)\b",
+         lambda m: now + timedelta(minutes=int(m.group(1)))),
+        (r"(\d+)\s*(h|hr|hrs|hour|hours)\b",
+         lambda m: now + timedelta(hours=int(m.group(1)))),
+        # «فردا» تنها → فردا ۹:۰۰
+        (r"(?:تا\s*)?(فردا|پس فردا|پس‌فردا)",
+         lambda m: _at(now.date() + timedelta(days=2 if m.group(1).startswith("پس") else 1), 9, 0)),
+    ]
+    for rx, fn in pats:
+        m = re.search(rx, s)
+        if not m:
+            continue
+        try:
+            due = fn(m)
+        except ValueError:
+            continue
+        clean = (orig[:m.start()] + " " + orig[m.end():])
+        clean = re.sub(r"\s+", " ", clean).strip(" ،-–—|").strip()
+        return (clean or orig), due
+    return orig, None
 
 def _fmt_due(iso):
     """نمایش شمسی زمان سررسید: «جمعه ۸ آذر ۱۴۰۴، ساعت ۰۹:۰۰»"""
@@ -244,8 +325,13 @@ def manage_task(action: str, task: str = "", task_id: int = 0, due: str = ""):
     if not isinstance(tasks, list): tasks = []
     if action == "add":
         if not (task or "").strip(): return "❌ متن تسک را بنویس."
-        due_dt = _parse_due(due) if (due or "").strip() else None
-        if (due or "").strip() and due_dt is None:
+        due_spec = (due or "").strip()
+        due_dt = _parse_due(due_spec) if due_spec else None
+        if due_dt is None:
+            # زمان را از توی متن تسک دربیاور («۱ دقیقه دیگه بگو درود»، «فردا ساعت ۹ زنگ بزن»)؛
+            # اگر | داده شده و زمانش فهمیده شد، | برنده است و متن دست نمی‌خورد.
+            task, due_dt = _extract_due_from_text(task)
+        if due_spec and due_dt is None:
             return ("❌ زمان یادآوری را نفهمیدم. مثال‌ها: 30m (۳۰ دقیقه دیگر)، 2h ، 14:30 ، "
                     "فردا 9:00 ، 2026-11-29 09:00")
         nid = max([t["id"] for t in tasks], default=0) + 1
@@ -303,7 +389,7 @@ tools = [
  {"type":"function","function":{"name":"search_web","description":"جستجوی پیشرفته وب برای تحقیق عمیق","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
  {"type":"function","function":{"name":"browse_url","description":"باز کردن و خواندن محتوای یک URL برای خلاصه، ترجمه یا پاسخ دربارهٔ آن صفحه","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
  {"type":"function","function":{"name":"execute_python","description":"نوشتن و اجرای کد پایتون و برگرداندن خروجی","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}},
- {"type":"function","function":{"name":"manage_task","description":"مدیریت تسک پروژه - فقط وقتی کاربر صریحا تسک گفت؛ اگر زمان یادآوری خواست (مثلاً «فردا ساعت ۹ یادم بنداز»)، due را هم بفرست","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["add","list","done","delete"]},"task":{"type":"string"},"task_id":{"type":"integer"},"due":{"type":"string","description":"زمان یادآوری (اختیاری): 30m یا 2h یا 14:30 یا فردا 9:00 یا 2026-11-29 09:00، به‌وقت تهران"}},"required":["action"]}}},
+ {"type":"function","function":{"name":"manage_task","description":"مدیریت تسک پروژه - فقط وقتی کاربر صریحا تسک گفت؛ اگر زمان یادآوری خواست (مثلاً «فردا ساعت ۹ یادم بنداز»)، due را هم بفرست؛ زمان را می‌توان در متن تسک هم نوشت (مثلاً «۱ دقیقه دیگه بگو درود»)، آن‌وقت due را خالی بگذار","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["add","list","done","delete"]},"task":{"type":"string"},"task_id":{"type":"integer"},"due":{"type":"string","description":"زمان یادآوری (اختیاری): 30m یا 2h یا 14:30 یا فردا 9:00 یا 2026-11-29 09:00، به‌وقت تهران"}},"required":["action"]}}},
  {"type":"function","function":{"name":"remember_info","description":"حافظه بلندمدت کاربر","parameters":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"action":{"type":"string","enum":["save","get","list"]}},"required":["key","action"]}}},
  {"type":"function","function":{"name":"file_store","description":"ذخیره و خواندن فایل متنی در دیتابیس","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["write","read","list"]},"filename":{"type":"string"},"content":{"type":"string"}},"required":["action","filename"]}}},
 ]
@@ -319,7 +405,7 @@ SYSTEM_PROMPT = """
 - اگر کاربر لینک/آدرس فرستاد یا خلاصه/ترجمهٔ یک صفحه را خواست، اول حتماً browse_url را با همان آدرس صدا بزن و فقط بر اساس متنی که واقعاً خواندی خلاصه یا ترجمه کن؛ اگر browse_url خطا داد همان خطا را بگو و محتوا را از خودت نساز
 - اگر کد یا تحلیل دیتا خواست با execute_python بنویس و اجرا کن
 - حافظه را با remember_info مدیریت کن
-- اگر کاربر خواست چیزی را یادآوری کنی (مثلاً «فردا ساعت ۹ یادم بنداز» یا «۱۰ دقیقه دیگه بهم بگو»)، با manage_task یک تسک زمان‌دار بساز (due را بفرست: 30m ، 2h ، 14:30 ، فردا 9:00) و زمان یادآوری را به کاربر بگو؛ تسک زمان‌دار سر موعد خودکار یادآوری می‌شود.
+- اگر کاربر خواست چیزی را یادآوری کنی (مثلاً «فردا ساعت ۹ یادم بنداز» یا «۱۰ دقیقه دیگه بهم بگو»)، با manage_task یک تسک زمان‌دار بساز (due را بفرست: 30m ، 2h ، 14:30 ، فردا 9:00 — یا زمان را در متن تسک بنویس و due را خالی بگذار) و زمان یادآوری را به کاربر بگو؛ تسک زمان‌دار سر موعد خودکار یادآوری می‌شود.
 - همیشه فارسی، دقیق و کاربردی جواب بده
 - هرگز نگو نمی‌توانم، تلاش کن
 - فرمت جواب برای تلگرام (مهم — خروجی خام در تلگرام به‌هم می‌ریزد):
@@ -1069,7 +1155,7 @@ async def webhook(req: Request):
             await send_message(chat_id,"فعلاً فقط پیام متنی را می‌فهمم 🙂")
             return {"ok":True}
         if text.startswith("/start"):
-            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• تسک با یادآوری: /task متن | زمان (مثلاً 30m یا فردا 9:00)\n• ابزارها: /tools ، /tool")
+            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• تسک با یادآوری: /task متن | زمان (مثلاً 30m یا فردا 9:00) — یا زمان را در متن بنویس\n• ابزارها: /tools ، /tool")
             return {"ok":True}
         if text.startswith("/settings"):
             cfg = await run(get_cfg)
@@ -1167,7 +1253,8 @@ async def webhook(req: Request):
             await send_message(chat_id, await run(manage_task,"list"))
             return {"ok":True}
         if text.startswith("/task "):
-            # فرمت: /task متن تسک | زمان — زمان اختیاری است: 30m ، 2h ، 14:30 ، فردا 9:00
+            # فرمت: /task متن تسک | زمان — زمان اختیاری است: 30m ، 2h ، 14:30 ، فردا 9:00؛
+            # اگر | نباشد، زمان از توی متن تسک درمی‌آید («۱ دقیقه دیگه بگو درود»).
             rest = text[6:].strip()
             parts = [p.strip() for p in rest.split("|", 1)]
             due = parts[1] if len(parts) > 1 else ""
