@@ -16,6 +16,12 @@
 # پیش‌نیاز: دیتابیس (Redis/KV) وصل باشد؛ بدون آن تسک‌ها بین دو پیام نمی‌مانند و
 # یادآوری کار نمی‌کند. /settings وضعیت دیتابیس را نشان می‌دهد.
 # استقرار: همین فایل را با نام api/index.py در پروژهٔ تلگرام Vercel بگذار و Redeploy کن.
+#
+# پروفایل‌های سریع — دو دکمهٔ ثابت پایین چت (Reply Keyboard):
+#   /save1 و /save2 تنظیمات فعلی (پرووایدر + مدل + کلید) را به‌عنوان پیش‌تنظیم ۱ یا ۲
+#   ذخیره می‌کنند؛ /profiles هر دو را نشان می‌دهد؛ با زدن دکمهٔ هر پروفایل،
+#   تنظیمات فعال همان می‌شود (روی دکمه نام پرووایدر/مدل نوشته می‌شود).
+#   دکمه‌ها متن ساده می‌فرستند، پس callback لازم نیست.
 
 from fastapi import FastAPI, Request, Response
 import os, time, json, httpx, traceback, asyncio, logging, ipaddress, socket, subprocess, sys
@@ -705,6 +711,100 @@ TOOL_LABELS = {
     "use_skill": "📚 در حال بارگذاری مهارت...",
 }
 
+# ---------- پروفایل‌های سریع (دو دکمهٔ ثابت) ----------
+# دو پیش‌تنظیم کامل (پرووایدر + مدل + کلید) در دیتابیس ذخیره می‌شود؛
+# دو دکمهٔ ثابت (Reply Keyboard) زیر ورودی چت می‌ماند و با زدن هر دکمه،
+# تنظیمات فعال به همان پیش‌تنظیم عوض می‌شود. دکمه‌ها متن ساده می‌فرستند،
+# پس نیازی به callback_query نیست؛ وب‌هوک متن دکمه را قبل از مسیر ایجنت می‌گیرد.
+_FA_DIGITS_OUT = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def _fa_num(n):
+    return str(n).translate(_FA_DIGITS_OUT)
+
+
+def get_profiles():
+    """هر دو پیش‌تنظیم: {"1": {base_url, model, api_key}, "2": {...}}"""
+    p = db_get("profiles", {}) or {}
+    return p if isinstance(p, dict) else {}
+
+
+def save_profile(n, cfg):
+    p = get_profiles()
+    p[str(n)] = {"base_url": cfg.get("base_url") or "", "model": cfg.get("model") or "",
+                 "api_key": cfg.get("api_key") or ""}
+    db_set("profiles", p)
+    return profile_label(n, p)
+
+
+def apply_profile(n):
+    """پیش‌تنظیم n را فعال می‌کند؛ پیام تأیید/خطا را برمی‌گرداند."""
+    p = get_profiles().get(str(n))
+    if not p or not p.get("api_key"):
+        return f"پروفایل {_fa_num(n)} هنوز ذخیره نشده.\nاول /provider و /model و /key را تنظیم کن، بعد /save{n} بزن."
+    db_set("settings", {"base_url": p["base_url"], "model": p["model"], "api_key": p["api_key"]})
+    return (f"✅ پروفایل {_fa_num(n)} فعال شد:\n• پرووایدر: {p['base_url']}\n• مدل: {p['model']}\n"
+            f"• کلید: {mask(p['api_key'])}\n\nاز حالا جواب‌ها با این تنظیمات می‌آیند. تست: /test")
+
+
+def active_profile():
+    """اگر تنظیمات فعلی دقیقاً یکی از پیش‌تنظیم‌ها باشد، شماره‌اش را می‌دهد؛ وگرنه None."""
+    cfg = get_cfg()
+    profiles = get_profiles()
+    for n in (1, 2):
+        p = profiles.get(str(n))
+        if p and p.get("base_url") == cfg["base_url"] and p.get("model") == cfg["model"] and p.get("api_key") == cfg["api_key"]:
+            return n
+    return None
+
+
+def profiles_text():
+    cfg = get_cfg()
+    profiles = get_profiles()
+    lines = ["👤 پروفایل‌ها:"]
+    for n in (1, 2):
+        p = profiles.get(str(n))
+        act = bool(p and p.get("base_url") == cfg["base_url"] and p.get("model") == cfg["model"] and p.get("api_key") == cfg["api_key"])
+        mark = " ← فعال" if act else ""
+        if p and p.get("api_key"):
+            lines.append(f"• {_fa_num(n)}: {p['base_url']} / {p['model']} (کلید: {mask(p['api_key'])}){mark}")
+        else:
+            lines.append(f"• {_fa_num(n)}: (خالی){mark}")
+    lines.append("\nذخیرهٔ تنظیمات فعلی: /save1 یا /save2\nجابه‌جایی: دکمه‌های پایین چت")
+    return "\n".join(lines)
+
+
+def _profile_short(p):
+    """نام کوتاه برای روی دکمه: پرووایدر / مدل."""
+    host = ""
+    try:
+        host = urlparse(p.get("base_url") or "").hostname or ""
+    except Exception:
+        host = ""
+    host = host.replace("api.", "")
+    if "." in host:
+        host = host.split(".")[0]
+    if not host:
+        host = "سفارشی"
+    model = (p.get("model") or "").split("/")[-1] or "—"
+    if len(model) > 18:
+        model = model[:18] + "…"
+    return f"{host} / {model}"
+
+
+def profile_label(n, profiles=None):
+    p = (profiles if profiles is not None else get_profiles()).get(str(n))
+    if not p or not p.get("api_key"):
+        return f"🔀 پروفایل {_fa_num(n)}"
+    return f"🔀 {_fa_num(n)}: {_profile_short(p)}"
+
+
+def profile_keyboard(profiles=None):
+    profiles = profiles if profiles is not None else get_profiles()
+    return {"keyboard": [[{"text": profile_label(1, profiles)}, {"text": profile_label(2, profiles)}]],
+            "resize_keyboard": True}
+
+
 async def agent_brain(user_id, user_text: str, on_status=None):
     async def status(t):
         if on_status:
@@ -995,13 +1095,16 @@ def _extract_long_code(markdown_text):
     files.reverse()
     return keep, files
 
-async def _post_tg_html(chat_id, chunk):
+async def _post_tg_html(chat_id, chunk, reply_markup=None):
     """یک پیام HTML می‌فرستد؛ اگر تلگرام parse را رد کرد، به متن ساده برمی‌گردد."""
     async with httpx.AsyncClient() as c:
+        payload = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
             r = await c.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                             json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML",
-                                   "disable_web_page_preview": True}, timeout=15)
+                             json=payload, timeout=15)
             body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
             if r.status_code == 200 and body.get("ok") is not False:
                 print(f"Sent to {chat_id}")
@@ -1010,8 +1113,11 @@ async def _post_tg_html(chat_id, chunk):
             print(f"Send err: HTTP {r.status_code} {desc[:200]}")
             if "parse" in desc.lower() or "entities" in desc.lower():
                 plain = html.unescape(re.sub(r"<[^>]+>", "", chunk))
+                payload2 = {"chat_id": chat_id, "text": plain[:TG_LIMIT]}
+                if reply_markup is not None:
+                    payload2["reply_markup"] = reply_markup
                 r2 = await c.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                                  json={"chat_id": chat_id, "text": plain[:TG_LIMIT]}, timeout=15)
+                                  json=payload2, timeout=15)
                 print(f"Send plain fallback: HTTP {r2.status_code}")
                 return r2.status_code == 200
             return False
@@ -1038,17 +1144,20 @@ async def send_document(chat_id, filename, content, caption=None):
     except Exception as e:
         print(f"SendDocument err: {e}")
 
-async def send_message(chat_id, text, allow_file=True):
+async def send_message(chat_id, text, allow_file=True, keyboard=True):
     """نقطه‌ی اصلی خروجی: Markdown -> HTML تلگرام، تقسیم هوشمند، کد طولانی -> فایل.
-    امضایش با قبل سازگار است؛ همه‌ی فراخوانی‌های قدیمی بدون تغییر کار می‌کنند."""
+    امضایش با قبل سازگار است؛ همه‌ی فراخوانی‌های قدیمی بدون تغییر کار می‌کنند.
+    keyboard=True یعنی دکمه‌های ثابت پروفایل (Reply Keyboard) با آخرین قطعه‌ی پیام می‌آید،
+    تا همیشه زیر ورودی چت بماند."""
     text = text or "انجام شد ✅"
     files = []
     body = text
     if allow_file:
         body, files = _extract_long_code(text)
     chunks = _split_tg_html(_md_to_tg_html(body)) or [_tg_escape(text)]
-    for chunk in chunks:
-        await _post_tg_html(chat_id, chunk)
+    kb = await run(profile_keyboard) if keyboard else None
+    for i, chunk in enumerate(chunks):
+        await _post_tg_html(chat_id, chunk, reply_markup=kb if i == len(chunks) - 1 else None)
         await asyncio.sleep(0.15)
     for fname, code, lang in files:
         await send_document(chat_id, fname, code, caption=f"📎 {fname}")
@@ -1155,14 +1264,16 @@ async def webhook(req: Request):
             await send_message(chat_id,"فعلاً فقط پیام متنی را می‌فهمم 🙂")
             return {"ok":True}
         if text.startswith("/start"):
-            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• تسک با یادآوری: /task متن | زمان (مثلاً 30m یا فردا 9:00) — یا زمان را در متن بنویس\n• ابزارها: /tools ، /tool")
+            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• پروفایل سریع: دو دکمهٔ پایین چت — ذخیره با /save1 و /save2 ، دیدن با /profiles\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• تسک با یادآوری: /task متن | زمان (مثلاً 30m یا فردا 9:00) — یا زمان را در متن بنویس\n• ابزارها: /tools ، /tool")
             return {"ok":True}
         if text.startswith("/settings"):
             cfg = await run(get_cfg)
             db_ok = await run(db_available)
+            act = await run(active_profile)
+            act_text = f"پروفایل {_fa_num(act)}" if act else "— (سفارشی)"
             src = lambda k: "ذخیره‌شده در ربات" if k in cfg["saved"] else "از Vercel"
             db_line = "دیتابیس: وصل است ✅" if db_ok else "دیتابیس: وصل نیست ❌ — /key و /provider و /model ذخیره نمی‌شوند"
-            await send_message(chat_id, f"⚙️ تنظیمات فعلی:\n• پرووایدر: {cfg['base_url']} ({src('base_url')})\n• مدل: {cfg['model']} ({src('model')})\n• کلید: {mask(cfg['api_key'])} ({src('api_key')})\n• {db_line}\n\nتغییر: /provider آدرس ، /model نام ، /key کلید\nتست: /test ، بازگشت به Vercel: /resetsettings")
+            await send_message(chat_id, f"⚙️ تنظیمات فعلی:\n• پرووایدر: {cfg['base_url']} ({src('base_url')})\n• مدل: {cfg['model']} ({src('model')})\n• کلید: {mask(cfg['api_key'])} ({src('api_key')})\n• پروفایل فعال: {act_text}\n• {db_line}\n\nتغییر: /provider آدرس ، /model نام ، /key کلید\nپروفایل‌ها: /profiles ، ذخیره: /save1 و /save2\nتست: /test ، بازگشت به Vercel: /resetsettings")
             return {"ok":True}
         if text.startswith("/resetsettings"):
             await run(db_set, "settings", {})
@@ -1263,6 +1374,28 @@ async def webhook(req: Request):
         if text.startswith("/memory"):
             await send_message(chat_id, await run(remember_info,"all","","list"))
             return {"ok":True}
+        if text.startswith("/save1") or text.startswith("/save2"):
+            n = 1 if text.startswith("/save1") else 2
+            cfg = await run(get_cfg)
+            if not cfg["api_key"] or not cfg["model"]:
+                await send_message(chat_id, "اول /provider و /model و /key را تنظیم کن، بعد /save1 یا /save2 بزن.")
+                return {"ok":True}
+            label = await run(save_profile, n, cfg)
+            warn = "" if await run(db_available) else "\n\n⚠️ دیتابیس (Redis/KV) وصل نیست؛ این پیش‌تنظیم ذخیره نمی‌شود و با پیام بعدی از بین می‌رود."
+            await send_message(chat_id, f"✅ پروفایل {_fa_num(n)} ذخیره شد:\n• پرووایدر: {cfg['base_url']}\n• مدل: {cfg['model']}\n• کلید: {mask(cfg['api_key'])}\n\nدکمه‌اش: «{label}»" + warn)
+            return {"ok":True}
+        if text.startswith("/profiles"):
+            await send_message(chat_id, await run(profiles_text))
+            return {"ok":True}
+        # دکمه‌های ثابت پروفایل: برچسب‌ها با «🔀» شروع می‌شوند؛ متن دکمه دقیقاً با
+        # برچسب ساخته‌شده مقایسه می‌شود (متن ورودی قبلاً با norm یکسان‌سازی شده،
+        # پس برچسب هم norm می‌شود). پیام معمولی که با «🔀» شروع نشود، این شاخه را رد می‌کند.
+        if text.startswith("🔀"):
+            _profiles = await run(get_profiles)
+            for _n in (1, 2):
+                if text == norm(profile_label(_n, _profiles)):
+                    await send_message(chat_id, await run(apply_profile, _n))
+                    return {"ok":True}
         print("PATH: agent")
         first = "⏳ دریافت شد، در حال پردازش..."
         st = await tg("sendMessage", chat_id=chat_id, text=first, disable_notification=True)
