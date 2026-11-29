@@ -20,11 +20,15 @@
 # پروفایل‌های سریع — دو دکمهٔ ثابت پایین چت (Reply Keyboard):
 #   /save1 و /save2 تنظیمات فعلی (پرووایدر + مدل + کلید) را به‌عنوان پیش‌تنظیم ۱ یا ۲
 #   ذخیره می‌کنند؛ /profiles هر دو را نشان می‌دهد؛ با زدن دکمهٔ هر پروفایل،
-#   تنظیمات فعال همان می‌شود (روی دکمه نام پرووایدر/مدل نوشته می‌شود).
+#   تنظیمات فعال همان می‌شود (روی دکمه فقط نام مدل نوشته می‌شود، کوتاه و یک‌خطی).
 #   دکمه‌ها متن ساده می‌فرستند، پس callback لازم نیست.
+#
+# دیدن تصویر — عکس (یا سند تصویری) با getFile دانلود و به‌صورت image_url به مدل
+# داده می‌شود؛ کپشن سؤال است، بدون کپشن توصیف خواسته می‌شود؛ ریپلای به عکس هم
+# کار می‌کند؛ اگر مدل تصویر را قبول نکرد، یک بار بدون تصویر تلاش می‌شود.
 
 from fastapi import FastAPI, Request, Response
-import os, time, json, httpx, traceback, asyncio, logging, ipaddress, socket, subprocess, sys
+import os, time, json, httpx, traceback, asyncio, logging, ipaddress, socket, subprocess, sys, base64
 import re, html
 from urllib.parse import urlparse, urljoin
 import inspect
@@ -658,8 +662,19 @@ def _trim_to_budget(messages, limit=30000):
     def _chars(ms):
         total = 0
         for m in ms:
-            if isinstance(m, dict): total += len(str(m.get("content") or ""))
-            else: total += len(str(getattr(m, "content", "") or ""))
+            c = m.get("content") if isinstance(m, dict) else getattr(m, "content", "")
+            if isinstance(c, list):
+                # محتوای چندبخشی (متن + تصویر): base64 تصویر شمرده نمی‌شود،
+                # وگرنه با هر عکس همهٔ تاریخچه بی‌دلیل حذف می‌شد.
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        total += 1000
+                    elif isinstance(part, dict):
+                        total += len(str(part.get("text") or ""))
+                    else:
+                        total += len(str(part))
+            else:
+                total += len(str(c or ""))
         return total
     while _chars(msgs) > limit:
         shrunk = _shrink_messages(msgs)
@@ -710,6 +725,63 @@ TOOL_LABELS = {
     "file_store": "📁 در حال کار با فایل...",
     "use_skill": "📚 در حال بارگذاری مهارت...",
 }
+
+# ---------- دیدن تصویر (Vision) ----------
+# مثل ورکر بیزینس: عکس (یا سند تصویری) با getFile دانلود و به‌صورت image_url
+# (data URL) به مدل داده می‌شود؛ کپشن سؤال است و بدون کپشن، توصیف خواسته می‌شود.
+# اگر پیام ریپلای به یک عکس باشد، همان عکس استفاده می‌شود. تاریخچه فقط «[عکس] ...»
+# را نگه می‌دارد، نه base64 را. اگر مدل تصویر را قبول نکرد (400/422)، یک بار
+# بدون تصویر و با یادداشت «(کاربر یه عکس هم فرستاده)» دوباره تلاش می‌شود.
+_PHOTO_MAX_BYTES = 5_000_000
+
+
+def _photo_file_id(m):
+    """بهترین file_id عکس از یک پیام: بزرگ‌ترین سایز تا ۵ مگابایت، یا سند تصویری."""
+    if not isinstance(m, dict):
+        return None
+    photos = m.get("photo")
+    if isinstance(photos, list) and photos:
+        ordered = sorted(photos, key=lambda p: (p.get("file_size") or p.get("width") or 0))
+        under = [p for p in ordered if not p.get("file_size") or p.get("file_size") <= _PHOTO_MAX_BYTES]
+        pick = (under or ordered)[-1]
+        return pick.get("file_id")
+    doc = m.get("document") or {}
+    if isinstance(doc, dict) and str(doc.get("mime_type") or "").startswith("image/"):
+        if not doc.get("file_size") or doc.get("file_size") <= _PHOTO_MAX_BYTES:
+            return doc.get("file_id")
+    return None
+
+
+async def _download_photo_data_url(file_id):
+    """فایل تلگرام را دانلود و به‌صورت data URL برمی‌گرداند؛ در خطا None."""
+    try:
+        meta = await tg("getFile", file_id=file_id)
+        file_path = (meta.get("result") or {}).get("file_path")
+        if not file_path:
+            print(f"Photo getFile failed: {str(meta)[:200]}")
+            return None
+        async with httpx.AsyncClient() as c:
+            r = await c.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=30)
+            if r.status_code != 200:
+                print(f"Photo download failed: HTTP {r.status_code}")
+                return None
+            data = r.content
+        if not data or len(data) > _PHOTO_MAX_BYTES:
+            print(f"Photo too big or empty: {len(data) if data else 0} bytes")
+            return None
+        ext = (file_path.rsplit(".", 1)[-1] if "." in file_path else "jpg").lower()
+        mime = "image/png" if ext == "png" else "image/webp" if ext == "webp" else "image/jpeg"
+        return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+    except Exception as e:
+        print(f"Photo download err: {e}")
+        return None
+
+
+def _is_vision_reject(err) -> bool:
+    """خطای 400/422 وقتی تصویر ضمیمه است: مدل/پرووایدر تصویر را قبول نمی‌کند."""
+    s = str(err)
+    return "400" in s or "422" in s
+
 
 # ---------- پروفایل‌های سریع (دو دکمهٔ ثابت) ----------
 # دو پیش‌تنظیم کامل (پرووایدر + مدل + کلید) در دیتابیس ذخیره می‌شود؛
@@ -775,21 +847,11 @@ def profiles_text():
 
 
 def _profile_short(p):
-    """نام کوتاه برای روی دکمه: پرووایدر / مدل."""
-    host = ""
-    try:
-        host = urlparse(p.get("base_url") or "").hostname or ""
-    except Exception:
-        host = ""
-    host = host.replace("api.", "")
-    if "." in host:
-        host = host.split(".")[0]
-    if not host:
-        host = "سفارشی"
+    """نام کوتاه برای روی دکمه: فقط نام مدل (کوتاه و یک‌خطی، با سلیقه)."""
     model = (p.get("model") or "").split("/")[-1] or "—"
     if len(model) > 18:
         model = model[:18] + "…"
-    return f"{host} / {model}"
+    return model
 
 
 def profile_label(n, profiles=None):
@@ -805,7 +867,7 @@ def profile_keyboard(profiles=None):
             "resize_keyboard": True}
 
 
-async def agent_brain(user_id, user_text: str, on_status=None):
+async def agent_brain(user_id, user_text: str, on_status=None, image_data_url=None, history_user_text=None):
     async def status(t):
         if on_status:
             try: await on_status(t)
@@ -819,9 +881,15 @@ async def agent_brain(user_id, user_text: str, on_status=None):
     history = await asyncio.to_thread(_load_history, user_id)
     skills = await asyncio.to_thread(get_skills)
     tl = tools + ([SKILL_TOOL] if skills else [])
+    hist_text = history_user_text or user_text
     messages = [{"role":"system","content":SYSTEM_PROMPT + skills_prompt(skills)}]
     messages.extend(history)
-    messages.append({"role":"user","content":user_text})
+    user_msg_index = len(messages)
+    if image_data_url:
+        messages.append({"role":"user","content":[{"type":"text","text":user_text},
+                                                  {"type":"image_url","image_url":{"url":image_data_url}}]})
+    else:
+        messages.append({"role":"user","content":user_text})
 
     async def call_tool(tc, step):
         name = tc.function.name
@@ -833,12 +901,13 @@ async def agent_brain(user_id, user_text: str, on_status=None):
             return f"خطای ابزار {name}: {e}"
 
     step = 0
+    vision_failed = False
     while step < MAX_STEPS and time.monotonic() - t0 < TIME_BUDGET:
         try:
             r = await asyncio.to_thread(lambda: _chat_create(cli, cfg, messages, tools=tl, tool_choice="auto", timeout=to()))
             msg = r.choices[0].message
             if not msg.tool_calls:
-                await asyncio.to_thread(_save_history, user_id, user_text, msg.content)
+                await asyncio.to_thread(_save_history, user_id, hist_text, msg.content)
                 return msg.content or "انجام شد ✅"
             messages.append(msg)
             labels = []
@@ -859,6 +928,14 @@ async def agent_brain(user_id, user_text: str, on_status=None):
             if _is_context_overflow(e):
                 print(f"AGENT context overflow, could not shrink further: {e}")
                 return "خطا: گفتگو خیلی طولانی شد و مدل آن را قبول نکرد. با /reset حافظه را پاک کن و دوباره بفرست."
+            if image_data_url and not vision_failed and _is_vision_reject(e):
+                # مدل/پرووایدر تصویر را قبول نکرد؛ یک بار بدون تصویر ادامه بده
+                vision_failed = True
+                print(f"Vision rejected ({str(e)[:200]}); retrying text-only")
+                messages[user_msg_index] = {"role":"user","content":user_text + "\n(کاربر یه عکس هم فرستاده)"}
+                image_data_url = None
+                step += 1
+                continue
             if "429" in str(e):
                 print("429 hit, waiting 5s...")
                 await asyncio.sleep(5)
@@ -872,7 +949,7 @@ async def agent_brain(user_id, user_text: str, on_status=None):
     await status("✍️ در حال نوشتن جواب نهایی...")
     try:
         final = await asyncio.to_thread(lambda: _chat_create(cli, cfg, messages, timeout=to()))
-        await asyncio.to_thread(_save_history, user_id, user_text, final.choices[0].message.content)
+        await asyncio.to_thread(_save_history, user_id, hist_text, final.choices[0].message.content)
         return final.choices[0].message.content or "تحقیق کامل شد ✅"
     except Exception as e: return f"خطا در جمع بندی: {e}"
 
@@ -1252,6 +1329,10 @@ async def webhook(req: Request):
         chat_id = msg["chat"]["id"]
         user_id = msg["from"]["id"]
         text = norm(msg.get("text") or msg.get("caption") or "")
+        # عکس (یا سند تصویری)؛ اگر پیام ریپلای به یک عکس باشد، همان عکس استفاده می‌شود
+        photo_file_id = _photo_file_id(msg) or _photo_file_id(msg.get("reply_to_message") or {})
+        if not text and photo_file_id:
+            text = "این عکس رو توصیف کن و بگو چی توشه."
         # مقدار /key هرگز در لاگ چاپ نمی‌شود (قبلاً متن کامل پیام، شامل کلید، لاگ می‌شد)
         if text.startswith("/key"):
             print(f"From {user_id}: /key *** (مقدار در لاگ ثبت نشد)")
@@ -1260,11 +1341,11 @@ async def webhook(req: Request):
         if user_id != ALLOWED_USER_ID:
             await send_message(chat_id,"⛔ شما دسترسی ندارید")
             return {"ok":True}
-        if not text:
+        if not text and not photo_file_id:
             await send_message(chat_id,"فعلاً فقط پیام متنی را می‌فهمم 🙂")
             return {"ok":True}
         if text.startswith("/start"):
-            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• پروفایل سریع: دو دکمهٔ پایین چت — ذخیره با /save1 و /save2 ، دیدن با /profiles\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• تسک با یادآوری: /task متن | زمان (مثلاً 30m یا فردا 9:00) — یا زمان را در متن بنویس\n• ابزارها: /tools ، /tool")
+            await send_message(chat_id,"سلام! من ایجنت هوشمند تو هستم 🤖\n• تحقیق عمیق: بگو تحقیق کن ...\n• اجرای کد: بگو کد بنویس و اجرا کن\n• لینک بفرست تا خلاصه کنم\n• عکس بفرست تا ببینمش (با کپشن سؤالت رو هم بنویس)\n• حافظه دائمی + تسک + فایل\n• تنظیمات مدل: /settings ، /provider ، /model ، /key ، /test\n• پروفایل سریع: دو دکمهٔ پایین چت — ذخیره با /save1 و /save2 ، دیدن با /profiles\n• مهارت‌ها: /skills ، /addskill ، /viewskill ، /delskill\n• تسک با یادآوری: /task متن | زمان (مثلاً 30m یا فردا 9:00) — یا زمان را در متن بنویس\n• ابزارها: /tools ، /tool")
             return {"ok":True}
         if text.startswith("/settings"):
             cfg = await run(get_cfg)
@@ -1407,8 +1488,16 @@ async def webhook(req: Request):
             if status_id and t != last["t"]:
                 last["t"] = t
                 await tg("editMessageText", chat_id=chat_id, message_id=status_id, text=t)
+        # دانلود عکس (اگر هست)؛ در خطا، بدون تصویر ولی با یادداشت ادامه می‌دهیم
+        image_data_url = None
+        hist_text = text
+        if photo_file_id:
+            image_data_url = await _download_photo_data_url(photo_file_id)
+            hist_text = f"[عکس] {text}"
+            if not image_data_url:
+                text = text + "\n(نتونستم عکس رو دانلود کنم؛ فقط متن رو می‌بینم)"
         try:
-            try: ans = await asyncio.wait_for(agent_brain(user_id, text, on_status), timeout=DEADLINE)
+            try: ans = await asyncio.wait_for(agent_brain(user_id, text, on_status, image_data_url=image_data_url, history_user_text=hist_text), timeout=DEADLINE)
             except asyncio.TimeoutError:
                 print("DEADLINE hit")
                 ans = "⏱ زمان پردازش تمام شد (سرویس مدل کند بود). یک بار دوباره بفرست یا سؤال را کوتاه‌تر کن."
